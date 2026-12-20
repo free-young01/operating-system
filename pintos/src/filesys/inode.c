@@ -2,7 +2,7 @@
 #include <debug.h>
 #include <list.h>
 #include <round.h>
-#include <string.h>
+#include "filesys/cache.h"
 #include "filesys/filesys.h"
 #include "filesys/free-map.h"
 #include "threads/malloc.h"
@@ -11,7 +11,6 @@
 /* Distinguishes the indexed format from the original extent format. */
 #define INODE_MAGIC 0x494e4458
 #define DIRECT_CNT 123
-#define SECTOR_LOCK_CNT 32
 #define INDIRECT_CNT (BLOCK_SECTOR_SIZE / sizeof (block_sector_t))
 #define MAX_DATA_SECTORS (DIRECT_CNT + INDIRECT_CNT + INDIRECT_CNT * INDIRECT_CNT)
 #define MAX_FILE_BYTES ((off_t) (MAX_DATA_SECTORS * BLOCK_SECTOR_SIZE))
@@ -60,45 +59,7 @@ struct sector_slot
 
 static struct list open_inodes;
 static struct lock open_inodes_lock;
-static struct lock sector_locks[SECTOR_LOCK_CNT];
 static const uint8_t zeros[BLOCK_SECTOR_SIZE];
-
-/* Serialize operations on the same sector, including partial writes. */
-static void
-read_bytes (block_sector_t sector, size_t offset, void *buffer, size_t size)
-{
-  struct lock *sector_lock = &sector_locks[sector % SECTOR_LOCK_CNT];
-  uint8_t data[BLOCK_SECTOR_SIZE];
-
-  lock_acquire (sector_lock);
-  if (offset == 0 && size == BLOCK_SECTOR_SIZE)
-    block_read (fs_device, sector, buffer);
-  else
-    {
-      block_read (fs_device, sector, data);
-      memcpy (buffer, data + offset, size);
-    }
-  lock_release (sector_lock);
-}
-
-static void
-write_bytes (block_sector_t sector, size_t offset, const void *buffer,
-             size_t size)
-{
-  struct lock *sector_lock = &sector_locks[sector % SECTOR_LOCK_CNT];
-  uint8_t data[BLOCK_SECTOR_SIZE];
-
-  lock_acquire (sector_lock);
-  if (offset == 0 && size == BLOCK_SECTOR_SIZE)
-    block_write (fs_device, sector, buffer);
-  else
-    {
-      block_read (fs_device, sector, data);
-      memcpy (data + offset, buffer, size);
-      block_write (fs_device, sector, data);
-    }
-  lock_release (sector_lock);
-}
 
 static size_t
 bytes_to_sectors (off_t length)
@@ -110,14 +71,14 @@ static block_sector_t
 read_slot (struct sector_slot slot)
 {
   block_sector_t sector;
-  read_bytes (slot.sector, slot.offset, &sector, sizeof sector);
+  cache_read (slot.sector, slot.offset, &sector, sizeof sector);
   return sector;
 }
 
 static void
 write_slot (struct sector_slot slot, block_sector_t sector)
 {
-  write_bytes (slot.sector, slot.offset, &sector, sizeof sector);
+  cache_write (slot.sector, slot.offset, &sector, sizeof sector);
 }
 
 /* Publish a pointer only after initializing the block it refers to. */
@@ -128,7 +89,7 @@ allocate_slot (struct sector_slot slot)
 
   if (!free_map_allocate (&sector))
     return 0;
-  write_bytes (sector, 0, zeros, sizeof zeros);
+  cache_write (sector, 0, zeros, sizeof zeros);
   write_slot (slot, sector);
   return sector;
 }
@@ -264,7 +225,7 @@ static off_t
 read_length (block_sector_t sector)
 {
   off_t length;
-  read_bytes (sector, offsetof (struct inode_disk, header.length),
+  cache_read (sector, offsetof (struct inode_disk, header.length),
               &length, sizeof length);
   return length;
 }
@@ -272,19 +233,15 @@ read_length (block_sector_t sector)
 static void
 write_length (block_sector_t sector, off_t length)
 {
-  write_bytes (sector, offsetof (struct inode_disk, header.length),
+  cache_write (sector, offsetof (struct inode_disk, header.length),
                &length, sizeof length);
 }
 
 void
 inode_init (void)
 {
-  size_t i;
-
   list_init (&open_inodes);
   lock_init (&open_inodes_lock);
-  for (i = 0; i < SECTOR_LOCK_CNT; i++)
-    lock_init (&sector_locks[i]);
 }
 
 /* Create an inode in an already reserved sector.  On failure the caller
@@ -297,8 +254,8 @@ inode_create (block_sector_t sector, off_t length, bool is_directory)
   if (length < 0 || length > MAX_FILE_BYTES
       || bytes_to_sectors (length) >= block_size (fs_device))
     return false;
-  write_bytes (sector, 0, zeros, sizeof zeros);
-  write_bytes (sector, 0, &header, sizeof header);
+  cache_write (sector, 0, zeros, sizeof zeros);
+  cache_write (sector, 0, &header, sizeof header);
   if (!allocate_blocks (sector, 0, length))
     return false;
   write_length (sector, length);
@@ -322,7 +279,7 @@ inode_open (block_sector_t sector)
 
   if (sector >= block_size (fs_device))
     return NULL;
-  read_bytes (sector, 0, &header, sizeof header);
+  cache_read (sector, 0, &header, sizeof header);
   if (header.magic != INODE_MAGIC)
     return NULL;
 
@@ -452,11 +409,14 @@ inode_read_at (struct inode *inode, void *buffer_, off_t size, off_t offset)
                                            offset / BLOCK_SECTOR_SIZE);
       if (chunk > size - done)
         chunk = size - done;
-      read_bytes (sector, sector_ofs, buffer + done, chunk);
+      cache_read (sector, sector_ofs, buffer + done, chunk);
       offset += chunk;
       done += chunk;
     }
 
+  if (!inode->is_directory && inode->sector != FREE_MAP_SECTOR
+      && offset % BLOCK_SECTOR_SIZE == 0 && offset < length)
+    cache_read_ahead (data_sector (inode->sector, offset / BLOCK_SECTOR_SIZE));
   return done;
 }
 
@@ -507,7 +467,7 @@ inode_write_at (struct inode *inode, const void *buffer_, off_t size,
                                            offset / BLOCK_SECTOR_SIZE);
       if (chunk > size - done)
         chunk = size - done;
-      write_bytes (sector, sector_ofs, buffer + done, chunk);
+      cache_write (sector, sector_ofs, buffer + done, chunk);
       offset += chunk;
       done += chunk;
     }

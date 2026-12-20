@@ -2,6 +2,7 @@
 #include <debug.h>
 #include <stdio.h>
 #include <string.h>
+#include "filesys/cache.h"
 #include "filesys/directory.h"
 #include "filesys/file.h"
 #include "filesys/free-map.h"
@@ -19,6 +20,7 @@ filesys_init (bool format)
   if (fs_device == NULL)
     PANIC ("No file system device found, can't initialize file system.");
 
+  cache_init ();
   inode_init ();
   free_map_init ();
   if (format)
@@ -30,7 +32,10 @@ void
 filesys_done (void)
 {
   if (fs_device != NULL)
-    free_map_close ();
+    {
+      free_map_close ();
+      cache_flush ();
+    }
 }
 
 /* Parse one path component.  Return 1 on success, 0 at the end, and
