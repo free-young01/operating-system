@@ -1,5 +1,6 @@
 #include "filesys/file.h"
 #include <debug.h>
+#include <limits.h>
 #include "filesys/inode.h"
 #include "threads/malloc.h"
 
@@ -7,7 +8,7 @@
 struct file 
   {
     struct inode *inode;        /* File's inode. */
-    off_t pos;                  /* Current position. */
+    unsigned pos;               /* Current position, including past EOF. */
     bool deny_write;            /* Has file_deny_write() been called? */
   };
 
@@ -18,7 +19,7 @@ struct file *
 file_open (struct inode *inode) 
 {
   struct file *file = calloc (1, sizeof *file);
-  if (inode != NULL && file != NULL)
+  if (inode != NULL && !inode_is_dir (inode) && file != NULL)
     {
       file->inode = inode;
       file->pos = 0;
@@ -68,7 +69,10 @@ file_get_inode (struct file *file)
 off_t
 file_read (struct file *file, void *buffer, off_t size) 
 {
-  off_t bytes_read = inode_read_at (file->inode, buffer, size, file->pos);
+  off_t bytes_read;
+  if (file->pos > INT_MAX)
+    return 0;
+  bytes_read = inode_read_at (file->inode, buffer, size, file->pos);
   file->pos += bytes_read;
   return bytes_read;
 }
@@ -88,13 +92,14 @@ file_read_at (struct file *file, void *buffer, off_t size, off_t file_ofs)
    starting at the file's current position.
    Returns the number of bytes actually written,
    which may be less than SIZE if end of file is reached.
-   (Normally we'd grow the file in that case, but file growth is
-   not yet implemented.)
-   Advances FILE's position by the number of bytes read. */
+   Advances FILE's position by the number of bytes written. */
 off_t
 file_write (struct file *file, const void *buffer, off_t size) 
 {
-  off_t bytes_written = inode_write_at (file->inode, buffer, size, file->pos);
+  off_t bytes_written;
+  if (file->pos > INT_MAX)
+    return 0;
+  bytes_written = inode_write_at (file->inode, buffer, size, file->pos);
   file->pos += bytes_written;
   return bytes_written;
 }
@@ -103,8 +108,6 @@ file_write (struct file *file, const void *buffer, off_t size)
    starting at offset FILE_OFS in the file.
    Returns the number of bytes actually written,
    which may be less than SIZE if end of file is reached.
-   (Normally we'd grow the file in that case, but file growth is
-   not yet implemented.)
    The file's current position is unaffected. */
 off_t
 file_write_at (struct file *file, const void *buffer, off_t size,
@@ -151,16 +154,15 @@ file_length (struct file *file)
 /* Sets the current position in FILE to NEW_POS bytes from the
    start of the file. */
 void
-file_seek (struct file *file, off_t new_pos)
+file_seek (struct file *file, unsigned new_pos)
 {
   ASSERT (file != NULL);
-  ASSERT (new_pos >= 0);
   file->pos = new_pos;
 }
 
 /* Returns the current position in FILE as a byte offset from the
    start of the file. */
-off_t
+unsigned
 file_tell (struct file *file) 
 {
   ASSERT (file != NULL);
