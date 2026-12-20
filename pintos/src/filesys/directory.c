@@ -1,73 +1,71 @@
 #include "filesys/directory.h"
-#include <stdio.h>
 #include <string.h>
-#include <list.h>
 #include "filesys/filesys.h"
 #include "filesys/inode.h"
 #include "threads/malloc.h"
 
-/* A directory. */
-struct dir 
+struct dir
   {
-    struct inode *inode;                /* Backing store. */
-    off_t pos;                          /* Current position. */
+    struct inode *inode;
+    off_t pos;
   };
 
-/* A single directory entry. */
-struct dir_entry 
+struct dir_entry
   {
-    block_sector_t inode_sector;        /* Sector number of header. */
-    char name[NAME_MAX + 1];            /* Null terminated file name. */
-    bool in_use;                        /* In use or free? */
+    block_sector_t inode_sector;
+    char name[NAME_MAX + 1];
+    bool in_use;
   };
 
-/* Creates a directory with space for ENTRY_CNT entries in the
-   given SECTOR.  Returns true if successful, false on failure. */
+#define FIRST_CHILD (2 * sizeof (struct dir_entry))
+
+/* Write the two reserved entries before exposing a new directory. */
 bool
-dir_create (block_sector_t sector, size_t entry_cnt)
+dir_init (block_sector_t sector, block_sector_t parent)
 {
-  return inode_create (sector, entry_cnt * sizeof (struct dir_entry), true);
+  struct dir_entry entries[2] = { { sector, ".", true },
+                                  { parent, "..", true } };
+  struct inode *inode = inode_open (sector);
+  bool written;
+
+  if (inode == NULL)
+    return false;
+  written = inode_write_at (inode, entries, sizeof entries, 0) == sizeof entries;
+  inode_close (inode);
+  return written;
 }
 
-/* Opens and returns the directory for the given INODE, of which
-   it takes ownership.  Returns a null pointer on failure. */
 struct dir *
-dir_open (struct inode *inode) 
+dir_open (struct inode *inode)
 {
-  struct dir *dir = calloc (1, sizeof *dir);
-  if (inode != NULL && dir != NULL)
+  struct dir *dir = NULL;
+
+  if (inode != NULL && inode_is_dir (inode))
+    dir = malloc (sizeof *dir);
+  if (dir != NULL)
     {
       dir->inode = inode;
-      dir->pos = 0;
-      return dir;
+      dir->pos = FIRST_CHILD;
     }
   else
-    {
-      inode_close (inode);
-      free (dir);
-      return NULL; 
-    }
+    inode_close (inode);
+  return dir;
 }
 
-/* Opens the root directory and returns a directory for it.
-   Return true if successful, false on failure. */
 struct dir *
 dir_open_root (void)
 {
   return dir_open (inode_open (ROOT_DIR_SECTOR));
 }
 
-/* Opens and returns a new directory for the same inode as DIR.
-   Returns a null pointer on failure. */
 struct dir *
-dir_reopen (struct dir *dir) 
+dir_reopen (struct dir *dir)
 {
   return dir_open (inode_reopen (dir->inode));
 }
 
-/* Destroys DIR and frees associated resources. */
 void
-dir_close (struct dir *dir) 
+dir_close (struct dir *dir)
 {
   if (dir != NULL)
     {
@@ -76,161 +74,154 @@ dir_close (struct dir *dir)
     }
 }
 
-/* Returns the inode encapsulated by DIR. */
 struct inode *
-dir_get_inode (struct dir *dir) 
+dir_get_inode (struct dir *dir)
 {
   return dir->inode;
 }
 
-/* Searches DIR for a file with the given NAME.
-   If successful, returns true, sets *EP to the directory entry
-   if EP is non-null, and sets *OFSP to the byte offset of the
-   directory entry if OFSP is non-null.
-   otherwise, returns false and ignores EP and OFSP. */
 static bool
-lookup (const struct dir *dir, const char *name,
-        struct dir_entry *ep, off_t *ofsp) 
+valid_child_name (const char *name)
 {
-  struct dir_entry e;
-  size_t ofs;
-  
-  ASSERT (dir != NULL);
-  ASSERT (name != NULL);
+  return *name != '\0' && strlen (name) <= NAME_MAX && strchr (name, '/') == NULL
+         && strcmp (name, ".") != 0 && strcmp (name, "..") != 0;
+}
 
-  for (ofs = 0; inode_read_at (dir->inode, &e, sizeof e, ofs) == sizeof e;
-       ofs += sizeof e) 
-    if (e.in_use && !strcmp (name, e.name)) 
+/* Search a directory while its namespace lock is held. */
+static bool
+lookup (const struct dir *dir, const char *name, struct dir_entry *entry,
+        off_t *found_at)
+{
+  off_t ofs;
+
+  for (ofs = 0; inode_read_at (dir->inode, entry, sizeof *entry, ofs)
+                == sizeof *entry; ofs += sizeof *entry)
+    if (entry->in_use && strcmp (name, entry->name) == 0)
       {
-        if (ep != NULL)
-          *ep = e;
-        if (ofsp != NULL)
-          *ofsp = ofs;
+        if (found_at != NULL)
+          *found_at = ofs;
         return true;
       }
   return false;
 }
 
-/* Searches DIR for a file with the given NAME
-   and returns true if one exists, false otherwise.
-   On success, sets *INODE to an inode for the file, otherwise to
-   a null pointer.  The caller must close *INODE. */
 bool
-dir_lookup (const struct dir *dir, const char *name,
-            struct inode **inode) 
+dir_lookup (const struct dir *dir, const char *name, struct inode **inode)
 {
-  struct dir_entry e;
+  struct dir_entry entry;
 
-  ASSERT (dir != NULL);
-  ASSERT (name != NULL);
-
-  if (lookup (dir, name, &e, NULL))
-    *inode = inode_open (e.inode_sector);
-  else
-    *inode = NULL;
-
+  inode_dir_lock (dir->inode);
+  *inode = lookup (dir, name, &entry, NULL) ? inode_open (entry.inode_sector)
+                                          : NULL;
+  inode_dir_unlock (dir->inode);
   return *inode != NULL;
 }
 
-/* Adds a file named NAME to DIR, which must not already contain a
-   file by that name.  The file's inode is in sector
-   INODE_SECTOR.
-   Returns true if successful, false on failure.
-   Fails if NAME is invalid (i.e. too long) or a disk or memory
-   error occurs. */
 bool
 dir_add (struct dir *dir, const char *name, block_sector_t inode_sector)
 {
-  struct dir_entry e;
+  struct dir_entry entry;
   off_t ofs;
   bool success = false;
 
-  ASSERT (dir != NULL);
-  ASSERT (name != NULL);
-
-  /* Check NAME for validity. */
-  if (*name == '\0' || strlen (name) > NAME_MAX)
+  if (!valid_child_name (name))
     return false;
 
-  /* Check that NAME is not in use. */
-  if (lookup (dir, name, NULL, NULL))
-    goto done;
+  inode_dir_lock (dir->inode);
+  if (!lookup (dir, name, &entry, NULL))
+    {
+      for (ofs = FIRST_CHILD;
+           inode_read_at (dir->inode, &entry, sizeof entry, ofs) == sizeof entry;
+           ofs += sizeof entry)
+        if (!entry.in_use)
+          break;
 
-  /* Set OFS to offset of free slot.
-     If there are no free slots, then it will be set to the
-     current end-of-file.
-     
-     inode_read_at() will only return a short read at end of file.
-     Otherwise, we'd need to verify that we didn't get a short
-     read due to something intermittent such as low memory. */
-  for (ofs = 0; inode_read_at (dir->inode, &e, sizeof e, ofs) == sizeof e;
-       ofs += sizeof e) 
-    if (!e.in_use)
-      break;
-
-  /* Write slot. */
-  e.in_use = true;
-  strlcpy (e.name, name, sizeof e.name);
-  e.inode_sector = inode_sector;
-  success = inode_write_at (dir->inode, &e, sizeof e, ofs) == sizeof e;
-
- done:
+      memset (&entry, 0, sizeof entry);
+      entry.in_use = true;
+      entry.inode_sector = inode_sector;
+      strlcpy (entry.name, name, sizeof entry.name);
+      success = inode_write_at (dir->inode, &entry, sizeof entry, ofs)
+                == sizeof entry;
+    }
+  inode_dir_unlock (dir->inode);
   return success;
 }
 
-/* Removes any entry for NAME in DIR.
-   Returns true if successful, false on failure,
-   which occurs only if there is no file with the given NAME. */
-bool
-dir_remove (struct dir *dir, const char *name) 
+/* The caller holds the child's directory lock. */
+static bool
+is_empty (struct inode *inode)
 {
-  struct dir_entry e;
-  struct inode *inode = NULL;
-  bool success = false;
+  struct dir_entry entry;
   off_t ofs;
 
-  ASSERT (dir != NULL);
-  ASSERT (name != NULL);
+  for (ofs = FIRST_CHILD;
+       inode_read_at (inode, &entry, sizeof entry, ofs) == sizeof entry;
+       ofs += sizeof entry)
+    if (entry.in_use)
+      return false;
+  return true;
+}
 
-  /* Find directory entry. */
-  if (!lookup (dir, name, &e, &ofs))
+bool
+dir_remove (struct dir *dir, const char *name, bool directory_required)
+{
+  struct dir_entry entry;
+  struct inode *inode = NULL;
+  off_t ofs;
+  bool success = false;
+
+  if (!valid_child_name (name))
+    return false;
+
+  inode_dir_lock (dir->inode);
+  if (!lookup (dir, name, &entry, &ofs))
     goto done;
-
-  /* Open inode. */
-  inode = inode_open (e.inode_sector);
-  if (inode == NULL)
+  inode = inode_open (entry.inode_sector);
+  if (inode == NULL || (directory_required && !inode_is_dir (inode)))
     goto done;
+  if (inode_is_dir (inode))
+    {
+      bool removable;
+      /* Only real child links reach here.  Directory locks are taken
+         parent before child, including for the emptiness check. */
+      inode_dir_lock (inode);
+      removable = !inode_has_other_openers (inode) && is_empty (inode);
+      inode_dir_unlock (inode);
+      if (!removable)
+        goto done;
+    }
 
-  /* Erase directory entry. */
-  e.in_use = false;
-  if (inode_write_at (dir->inode, &e, sizeof e, ofs) != sizeof e) 
-    goto done;
-
-  /* Remove inode. */
-  inode_remove (inode);
-  success = true;
+  entry.in_use = false;
+  if (inode_write_at (dir->inode, &entry, sizeof entry, ofs) == sizeof entry)
+    {
+      inode_remove (inode);
+      success = true;
+    }
 
  done:
+  inode_dir_unlock (dir->inode);
   inode_close (inode);
   return success;
 }
 
-/* Reads the next directory entry in DIR and stores the name in
-   NAME.  Returns true if successful, false if the directory
-   contains no more entries. */
 bool
 dir_readdir (struct dir *dir, char name[NAME_MAX + 1])
 {
-  struct dir_entry e;
+  struct dir_entry entry;
+  bool found = false;
 
-  while (inode_read_at (dir->inode, &e, sizeof e, dir->pos) == sizeof e) 
+  inode_dir_lock (dir->inode);
+  while (inode_read_at (dir->inode, &entry, sizeof entry, dir->pos)
+         == sizeof entry)
     {
-      dir->pos += sizeof e;
-      if (e.in_use)
+      dir->pos += sizeof entry;
+      if (entry.in_use)
         {
-          strlcpy (name, e.name, NAME_MAX + 1);
-          return true;
-        } 
+          strlcpy (name, entry.name, NAME_MAX + 1);
+          found = true;
+          break;
+        }
     }
-  return false;
+  inode_dir_unlock (dir->inode);
+  return found;
 }

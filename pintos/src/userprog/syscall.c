@@ -6,8 +6,10 @@
 #include <syscall-nr.h>
 #include "devices/input.h"
 #include "devices/shutdown.h"
+#include "filesys/directory.h"
 #include "filesys/file.h"
 #include "filesys/filesys.h"
+#include "filesys/inode.h"
 #include "lib/kernel/stdio.h"
 #include "threads/interrupt.h"
 #include "threads/malloc.h"
@@ -27,6 +29,7 @@ struct file_descriptor
   {
     int fd;
     struct file *file;
+    struct dir *dir;
     struct list_elem elem;
   };
 
@@ -77,21 +80,26 @@ find_file_descriptor (int fd)
   return NULL;
 }
 
+static void
+close_descriptor (struct file_descriptor *descriptor)
+{
+  file_close (descriptor->file);
+  dir_close (descriptor->dir);
+  free (descriptor);
+}
+
 /* A process also closes descriptors it forgot to close explicitly. */
 void
 syscall_close_all (void)
 {
   struct list *files = &thread_current ()->open_files;
 
-  filesys_lock_acquire ();
   while (!list_empty (files))
     {
       struct file_descriptor *descriptor =
         list_entry (list_pop_front (files), struct file_descriptor, elem);
-      file_close (descriptor->file);
-      free (descriptor);
+      close_descriptor (descriptor);
     }
-  filesys_lock_release ();
 }
 
 /* Report the exit status to the parent and stop this process. */
@@ -137,24 +145,28 @@ validate_user_buffer (const void *buffer, size_t size, bool writable)
 
 /* Pin only one page at a time, even for buffers larger than user RAM. */
 static bool
-copy_from_user (void *destination, const void *source, size_t size)
+copy_user_memory (void *destination, const void *source, size_t size,
+                  bool to_user)
 {
   while (size > 0)
     {
-      size_t chunk = PGSIZE - pg_ofs (source);
+      const void *address = to_user ? destination : source;
+      size_t chunk = PGSIZE - pg_ofs (address);
       if (chunk > size)
         chunk = size;
 #ifdef VM
-      if (!vm_pin (source, false, thread_current ()->user_esp))
+      if (!vm_pin (address, to_user, thread_current ()->user_esp))
         return false;
 #else
-      if (source == NULL || !is_user_vaddr (source)
-          || pagedir_get_page (thread_current ()->pagedir, source) == NULL)
+      uint32_t *pd = thread_current ()->pagedir;
+      if (address == NULL || !is_user_vaddr (address)
+          || pagedir_get_page (pd, address) == NULL
+          || (to_user && !pagedir_is_writable (pd, address)))
         return false;
 #endif
       memcpy (destination, source, chunk);
 #ifdef VM
-      vm_unpin (source);
+      vm_unpin (address);
 #endif
       source = (const uint8_t *) source + chunk;
       destination = (uint8_t *) destination + chunk;
@@ -174,7 +186,8 @@ write_console (const void *buffer, unsigned size)
       unsigned chunk = size - done;
       if (chunk > sizeof copy)
         chunk = sizeof copy;
-      if (!copy_from_user (copy, (const uint8_t *) buffer + done, chunk))
+      if (!copy_user_memory (copy, (const uint8_t *) buffer + done, chunk,
+                             false))
         exit_with_status (-1);
       putbuf (copy, chunk);
       done += chunk;
@@ -182,15 +195,16 @@ write_console (const void *buffer, unsigned size)
   return done;
 }
 
-/* User pages are pinned before the file lock, so file I/O cannot fault. */
+/* Pin each user page before entering file I/O. */
 static int
 transfer (int fd, void *buffer, unsigned size, bool write)
 {
   struct file_descriptor *descriptor = find_file_descriptor (fd);
   unsigned done = 0;
   validate_user_buffer (buffer, size, !write);
-  if (size > INT_MAX || ((write ? fd != 1 : fd != 0)
-                         && descriptor == NULL))
+  if (size > INT_MAX
+      || ((write ? fd != 1 : fd != 0)
+          && (descriptor == NULL || descriptor->file == NULL)))
     return -1;
   if (write && fd == 1)
     return write_console (buffer, size);
@@ -213,12 +227,8 @@ transfer (int fd, void *buffer, unsigned size, bool write)
           count = chunk;
         }
       else
-        {
-          filesys_lock_acquire ();
-          count = write ? file_write (descriptor->file, address, chunk)
-                        : file_read (descriptor->file, address, chunk);
-          filesys_lock_release ();
-        }
+        count = write ? file_write (descriptor->file, address, chunk)
+                      : file_read (descriptor->file, address, chunk);
 #ifdef VM
       vm_unpin (address);
 #endif
@@ -243,7 +253,7 @@ read_user_argument (const struct intr_frame *f, unsigned index)
     exit_with_status (-1);
   source = (const void *) (stack + index * sizeof value);
   validate_user_buffer (source, sizeof value, false);
-  if (!copy_from_user (&value, source, sizeof value))
+  if (!copy_user_memory (&value, source, sizeof value, false))
     exit_with_status (-1);
   return value;
 }
@@ -263,7 +273,7 @@ copy_user_string (const char *source)
     {
       uintptr_t address = first + i;
       if (address < first || address >= (uintptr_t) PHYS_BASE
-          || !copy_from_user (&copy[i], (const void *) address, 1))
+          || !copy_user_memory (&copy[i], (const void *) address, 1, false))
         {
           palloc_free_page (copy);
           exit_with_status (-1);
@@ -319,19 +329,16 @@ syscall_handler (struct intr_frame *f)
         unsigned initial_size = read_user_argument (f, 2);
         char *name = copy_user_string (source);
 
-        f->eax = false;
-        if (name != NULL && initial_size <= INT_MAX)
-          {
-            filesys_lock_acquire ();
-            f->eax = filesys_create (name, initial_size);
-            filesys_lock_release ();
-          }
+        f->eax = name != NULL && initial_size <= INT_MAX
+                 && filesys_create (name, initial_size);
         if (name != NULL)
           palloc_free_page (name);
       }
       break;
 
     case SYS_REMOVE:
+    case SYS_MKDIR:
+    case SYS_CHDIR:
       {
         const char *source = (const char *) read_user_argument (f, 1);
         char *name = copy_user_string (source);
@@ -339,9 +346,12 @@ syscall_handler (struct intr_frame *f)
         f->eax = false;
         if (name != NULL)
           {
-            filesys_lock_acquire ();
-            f->eax = filesys_remove (name);
-            filesys_lock_release ();
+            if (call == SYS_REMOVE)
+              f->eax = filesys_remove (name);
+            else if (call == SYS_MKDIR)
+              f->eax = filesys_mkdir (name);
+            else
+              f->eax = filesys_chdir (name);
             palloc_free_page (name);
           }
       }
@@ -351,31 +361,29 @@ syscall_handler (struct intr_frame *f)
       {
         const char *source = (const char *) read_user_argument (f, 1);
         char *name = copy_user_string (source);
-        struct file_descriptor *descriptor = NULL;
-        struct file *file = NULL;
+        struct file_descriptor *descriptor;
         struct thread *cur = thread_current ();
 
         f->eax = -1;
         if (name == NULL)
           break;
-        descriptor = malloc (sizeof *descriptor);
+        descriptor = cur->next_fd < INT_MAX ? calloc (1, sizeof *descriptor)
+                                            : NULL;
         if (descriptor != NULL)
           {
-            filesys_lock_acquire ();
-            file = filesys_open (name);
-            if (file != NULL && cur->next_fd < INT_MAX)
+            struct inode *inode = filesys_open_inode (name);
+            if (inode != NULL && inode_is_dir (inode))
+              descriptor->dir = dir_open (inode);
+            else
+              descriptor->file = file_open (inode);
+            if (descriptor->dir != NULL || descriptor->file != NULL)
               {
                 descriptor->fd = cur->next_fd++;
-                descriptor->file = file;
                 list_push_back (&cur->open_files, &descriptor->elem);
                 f->eax = descriptor->fd;
               }
             else
-              {
-                file_close (file);
-                free (descriptor);
-              }
-            filesys_lock_release ();
+              free (descriptor);
           }
         palloc_free_page (name);
       }
@@ -389,10 +397,7 @@ syscall_handler (struct intr_frame *f)
         if (descriptor != NULL)
           {
             list_remove (&descriptor->elem);
-            filesys_lock_acquire ();
-            file_close (descriptor->file);
-            filesys_lock_release ();
-            free (descriptor);
+            close_descriptor (descriptor);
           }
       }
       break;
@@ -402,12 +407,53 @@ syscall_handler (struct intr_frame *f)
         int fd = (int) read_user_argument (f, 1);
         struct file_descriptor *descriptor = find_file_descriptor (fd);
 
+        f->eax = descriptor != NULL && descriptor->file != NULL
+                 ? file_length (descriptor->file) : -1;
+      }
+      break;
+
+    case SYS_READDIR:
+      {
+        int fd = (int) read_user_argument (f, 1);
+        char *destination = (char *) read_user_argument (f, 2);
+        struct file_descriptor *descriptor = find_file_descriptor (fd);
+        char name[NAME_MAX + 1];
+
+        f->eax = false;
+        if (descriptor != NULL && descriptor->dir != NULL)
+          {
+            validate_user_buffer (destination, sizeof name, true);
+            if (dir_readdir (descriptor->dir, name))
+              {
+                if (!copy_user_memory (destination, name, strlen (name) + 1,
+                                       true))
+                  exit_with_status (-1);
+                f->eax = true;
+              }
+          }
+      }
+      break;
+
+    case SYS_ISDIR:
+      {
+        int fd = (int) read_user_argument (f, 1);
+        struct file_descriptor *descriptor = find_file_descriptor (fd);
+        f->eax = descriptor != NULL && descriptor->dir != NULL;
+      }
+      break;
+
+    case SYS_INUMBER:
+      {
+        int fd = (int) read_user_argument (f, 1);
+        struct file_descriptor *descriptor = find_file_descriptor (fd);
+
         f->eax = -1;
         if (descriptor != NULL)
           {
-            filesys_lock_acquire ();
-            f->eax = file_length (descriptor->file);
-            filesys_lock_release ();
+            struct inode *inode = descriptor->dir != NULL
+                                  ? dir_get_inode (descriptor->dir)
+                                  : file_get_inode (descriptor->file);
+            f->eax = inode_get_inumber (inode);
           }
       }
       break;
@@ -428,7 +474,8 @@ syscall_handler (struct intr_frame *f)
         int fd = (int) read_user_argument (f, 1);
         void *address = (void *) read_user_argument (f, 2);
         struct file_descriptor *descriptor = find_file_descriptor (fd);
-        f->eax = descriptor != NULL ? vm_mmap (descriptor->file, address) : -1;
+        f->eax = descriptor != NULL && descriptor->file != NULL
+                 ? vm_mmap (descriptor->file, address) : -1;
       }
       break;
 
@@ -444,12 +491,8 @@ syscall_handler (struct intr_frame *f)
         unsigned position = read_user_argument (f, 2);
         struct file_descriptor *descriptor = find_file_descriptor (fd);
 
-        if (descriptor != NULL && position <= INT_MAX)
-          {
-            filesys_lock_acquire ();
-            file_seek (descriptor->file, position);
-            filesys_lock_release ();
-          }
+        if (descriptor != NULL && descriptor->file != NULL)
+          file_seek (descriptor->file, position);
       }
       break;
 
@@ -458,13 +501,8 @@ syscall_handler (struct intr_frame *f)
         int fd = (int) read_user_argument (f, 1);
         struct file_descriptor *descriptor = find_file_descriptor (fd);
 
-        f->eax = -1;
-        if (descriptor != NULL)
-          {
-            filesys_lock_acquire ();
-            f->eax = file_tell (descriptor->file);
-            filesys_lock_release ();
-          }
+        f->eax = descriptor != NULL && descriptor->file != NULL
+                 ? file_tell (descriptor->file) : UINT_MAX;
       }
       break;
 

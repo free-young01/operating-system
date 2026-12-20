@@ -115,6 +115,7 @@ struct thread
     struct list open_files;              /* This process's file descriptors. */
     int next_fd;                         /* Next descriptor, starting at 2. */
     struct file *executable;             /* Running executable held open. */
+    struct dir *cwd;                     /* Current working directory. */
 #endif
 
 #ifdef VM

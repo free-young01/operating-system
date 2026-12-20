@@ -50,6 +50,7 @@ struct start_process_info
   {
     char *cmdline;
     struct child_process *child;
+    struct dir *cwd;
   };
 
 static void child_process_release (struct child_process *child);
@@ -61,8 +62,10 @@ tid_t
 process_execute (const char *file_name) 
 {
   char *fn_copy;
+  struct thread *parent = thread_current ();
   struct child_process *child;
   struct start_process_info *start_info;
+  struct dir *cwd;
   tid_t tid;
 
   /* Make a copy of FILE_NAME.
@@ -74,12 +77,14 @@ process_execute (const char *file_name)
 
   child = malloc (sizeof *child);
   start_info = malloc (sizeof *start_info);
-  if (child == NULL || start_info == NULL)
+  cwd = parent->cwd != NULL ? dir_reopen (parent->cwd) : dir_open_root ();
+  if (child == NULL || start_info == NULL || cwd == NULL)
     {
       if (child != NULL)
         free (child);
       if (start_info != NULL)
         free (start_info);
+      dir_close (cwd);
       palloc_free_page (fn_copy);
       return TID_ERROR;
     }
@@ -92,13 +97,15 @@ process_execute (const char *file_name)
   sema_init (&child->exited, 0);
   start_info->cmdline = fn_copy;
   start_info->child = child;
-  list_push_back (&thread_current ()->children, &child->elem);
+  start_info->cwd = cwd;
+  list_push_back (&parent->children, &child->elem);
 
   /* Create a new thread to execute FILE_NAME. */
   tid = thread_create (file_name, PRI_DEFAULT, start_process, start_info);
   if (tid == TID_ERROR)
     {
       list_remove (&child->elem);
+      dir_close (cwd);
       free (start_info);
       palloc_free_page (fn_copy);
       free (child);
@@ -129,6 +136,7 @@ start_process (void *file_name_)
   bool success;
 
   thread_current ()->child_info = start_info->child;
+  thread_current ()->cwd = start_info->cwd;
   free (start_info);
 
   /* Initialize interrupt frame and load executable. */
@@ -215,11 +223,11 @@ process_exit (void)
   vm_destroy ();
 #endif
   syscall_close_all ();
+  dir_close (cur->cwd);
+  cur->cwd = NULL;
   if (cur->executable != NULL)
     {
-      filesys_lock_acquire ();
       file_close (cur->executable);
-      filesys_lock_release ();
       cur->executable = NULL;
     }
 
@@ -367,7 +375,6 @@ load (char *file_name, void (**eip) (void), void **esp)
   char *save_ptr;
   off_t file_ofs;
   bool success = false;
-  bool file_lock_held = false;
   int i;
 
   /* Allocate and activate page directory. */
@@ -396,8 +403,6 @@ load (char *file_name, void (**eip) (void), void **esp)
            sizeof thread_current ()->name);
 
   /* Open executable file. */
-  filesys_lock_acquire ();
-  file_lock_held = true;
   file = filesys_open (program_name);
   if (file == NULL) 
     {
@@ -469,27 +474,15 @@ load (char *file_name, void (**eip) (void), void **esp)
                   read_bytes = 0;
                   zero_bytes = ROUND_UP (page_offset + phdr.p_memsz, PGSIZE);
                 }
-#ifdef VM
-              /* VM allocation can evict a page and acquire the file lock. */
-              filesys_lock_release ();
-              file_lock_held = false;
-#endif
               if (!load_segment (file, file_page, (void *) mem_page,
                                  read_bytes, zero_bytes, writable))
                 goto done;
-#ifdef VM
-              filesys_lock_acquire ();
-              file_lock_held = true;
-#endif
             }
           else
             goto done;
           break;
         }
     }
-
-  filesys_lock_release ();
-  file_lock_held = false;
 
   /* Set up stack. */
   if (!setup_stack (esp, file_name))
@@ -502,10 +495,6 @@ load (char *file_name, void (**eip) (void), void **esp)
 
  done:
   /* We arrive here whether the load is successful or not. */
-  if (file_lock_held)
-    {
-      filesys_lock_release ();
-    }
   if (file_name_copy != NULL)
     palloc_free_page (file_name_copy);
   return success;
