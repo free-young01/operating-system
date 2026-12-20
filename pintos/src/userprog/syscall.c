@@ -14,7 +14,6 @@
 #include "threads/interrupt.h"
 #include "threads/malloc.h"
 #include "threads/palloc.h"
-#include "threads/synch.h"
 #include "threads/thread.h"
 #include "threads/vaddr.h"
 #include "userprog/pagedir.h"
@@ -42,25 +41,10 @@ static uint32_t read_user_argument (const struct intr_frame *f,
 static char *copy_user_string (const char *source);
 static struct file_descriptor *find_file_descriptor (int fd);
 
-static struct lock filesys_lock;
-
 void
 syscall_init (void) 
 {
-  lock_init (&filesys_lock);
   intr_register_int (0x30, 3, INTR_ON, syscall_handler, "syscall");
-}
-
-void
-filesys_lock_acquire (void)
-{
-  lock_acquire (&filesys_lock);
-}
-
-void
-filesys_lock_release (void)
-{
-  lock_release (&filesys_lock);
 }
 
 /* Find FD in the current process only. */

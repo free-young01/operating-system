@@ -15,7 +15,6 @@
 #include "threads/thread.h"
 #include "threads/vaddr.h"
 #include "userprog/pagedir.h"
-#include "userprog/syscall.h"
 
 #define STACK_LIMIT (8 * 1024 * 1024)
 #define PAGE_SECTORS (PGSIZE / BLOCK_SECTOR_SIZE)
@@ -258,10 +257,8 @@ allocate_frame (void)
           if (victim->mapping != NULL && dirty)
             {
               off_t written;
-              filesys_lock_acquire ();
               written = file_write_at (victim->file, kpage,
                                        victim->read_bytes, victim->offset);
-              filesys_lock_release ();
               if (written != (off_t) victim->read_bytes)
                 {
                   bool restored = pagedir_set_page (pd, victim->upage,
@@ -305,10 +302,8 @@ claim (struct vm_page *p)
       memset (kpage, 0, PGSIZE);
       if (p->read_bytes != 0)
         {
-          filesys_lock_acquire ();
           ok = file_read_at (p->file, kpage, p->read_bytes, p->offset)
                == (off_t) p->read_bytes;
-          filesys_lock_release ();
         }
     }
   if (!ok || !pagedir_set_page (p->owner->pagedir, p->upage,
@@ -385,10 +380,8 @@ remove_mapping (struct vm_mapping *mapping, bool writeback)
                 || pagedir_is_dirty (p->owner->pagedir, p->kpage)))
           {
             off_t written;
-            filesys_lock_acquire ();
             written = file_write_at (p->file, p->kpage,
                                      p->read_bytes, p->offset);
-            filesys_lock_release ();
             if (written != (off_t) p->read_bytes)
               return false;
             pagedir_set_dirty (p->owner->pagedir, p->upage, false);
@@ -403,9 +396,7 @@ remove_mapping (struct vm_mapping *mapping, bool writeback)
       free_page (&p->hash_elem, NULL);
     }
   list_remove (&mapping->elem);
-  filesys_lock_acquire ();
   file_close (mapping->file);
-  filesys_lock_release ();
   free (mapping);
   cond_broadcast (&frame_available, &vm_lock);
   return true;
@@ -424,10 +415,8 @@ vm_mmap (struct file *file, void *address)
       || !is_user_vaddr (address))
     return -1;
   lock_acquire (&vm_lock);
-  filesys_lock_acquire ();
   length = file_length (file);
   reopened = file_reopen (file);
-  filesys_lock_release ();
   if (reopened == NULL)
     goto done;
   if (length <= 0 || (size_t) length > (uintptr_t) PHYS_BASE - (uintptr_t) address
@@ -465,9 +454,7 @@ vm_mmap (struct file *file, void *address)
   goto done;
 
 close_file:
-  filesys_lock_acquire ();
   file_close (reopened);
-  filesys_lock_release ();
 done:
   lock_release (&vm_lock);
   return id;
